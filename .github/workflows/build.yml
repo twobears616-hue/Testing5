@@ -1,0 +1,1471 @@
+name: Build MoonBun
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+      - name: Write mod files
+        run: |
+          mkdir -p src/main/java/myclient src/main/resources
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'moonbun'
+          EOF
+
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version '1.17-SNAPSHOT'
+          }
+          version = '2.1.0'
+          repositories {
+              maven { url = 'https://maven.blamejared.com/' }
+              maven { url = 'https://api.modrinth.com/maven' }
+          }
+          loom {
+              mixin {
+                  useLegacyMixinAp = true
+                  defaultRefmapName = 'moonbun.refmap.json'
+              }
+          }
+          dependencies {
+              // JEI (MIT license), packed inside this mod's jar
+              include 'mezz.jei:jei-1.21.11-fabric:27.4.0.15'
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.19.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.3+1.21.11'
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json << 'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "moonbun",
+            "version": "1.0.0",
+            "name": "MoonBun Client",
+            "mixins": ["moonbun.mixins.json", "smoothmoves.mixins.json"],
+            "environment": "client",
+            "entrypoints": { "client": ["myclient.MyClient", "smoothmoves.Smooth"] },
+            "breaks": { "smoothmoves": "*" },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "1.21.11",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/java/myclient/MyClient.java << 'EOF'
+          package myclient;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import java.nio.file.*;
+          import java.time.LocalTime;
+          import java.time.format.DateTimeFormatter;
+          import java.util.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.Screens;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.CloudStatus;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.options.OptionsScreen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.client.gui.components.debug.DebugScreenEntries;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.PauseScreen;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.gui.screens.inventory.ContainerScreen;
+          import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.EquipmentSlot;
+          import net.minecraft.world.inventory.AbstractContainerMenu;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.ItemStack;
+          import org.lwjgl.glfw.GLFW;
+
+          public class MyClient implements ClientModInitializer {
+              static final String[] MODS = {"Fullbright", "Drop All", "Toggle Sprint", "FPS", "CPS", "Ping",
+                      "Coordinates", "Direction", "Clock", "Keystrokes", "Armor HUD", "Hitboxes", "FPS Boost", "JEI", "NoHurtCam", "Animations",
+                  "Small Items", "Block Overlay", "Fast XP", "No Crystal Effect",
+                  "Texture Packs", "Tiers", "Health", "Shield Status"};
+              public static final Set<String> ON = new HashSet<>();
+              private final List<Long> clicks = new ArrayList<>();
+              private boolean shiftWas, attackWas, brightWas;
+
+              @Override
+              public void onInitializeClient() {
+                  load();
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+                  HudRenderCallback.EVENT.register((g, delta) -> hud(g));
+                  ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
+                      if (screen instanceof PauseScreen) {
+                          Screens.getButtons(screen).add(Button.builder(Component.literal("Mod Menu"),
+                                  b -> client.setScreen(new Menu())).bounds(4, 4, 80, 20).build());
+                      } else if (!ON.contains("Drop All")) {
+                          return;
+                      } else if (screen instanceof InventoryScreen inv) {
+                          drop(client, screen, "Drop All", width / 2 - 40, height / 2 - 105, inv.getMenu(), 5, 46);
+                      } else if (screen instanceof ContainerScreen chest) {
+                          int rows = chest.getMenu().getRowCount();
+                          int size = rows * 9;
+                          int y = Math.max(2, height / 2 - (114 + rows * 18) / 2 - 22);
+                          drop(client, screen, "Drop Chest", width / 2 - 84, y, chest.getMenu(), 0, size);
+                          drop(client, screen, "Drop Inv", width / 2 + 4, y, chest.getMenu(), size, size + 36);
+                      }
+                  });
+              }
+
+              private void tick(Minecraft mc) {
+                  boolean shift = InputConstants.isKeyDown(mc.getWindow(), GLFW.GLFW_KEY_RIGHT_SHIFT);
+                  if (shift && !shiftWas && mc.screen == null) mc.setScreen(new Menu());
+                  shiftWas = shift;
+                  if (mc.player == null) return;
+
+                  boolean attack = mc.screen == null && mc.options.keyAttack.isDown();
+                  if (attack && !attackWas) clicks.add(System.currentTimeMillis());
+                  attackWas = attack;
+                  clicks.removeIf(t -> t < System.currentTimeMillis() - 1000);
+
+                  boolean bright = ON.contains("Fullbright");
+                  if (bright && !mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
+                      mc.player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, -1, 0, false, false, false));
+                  } else if (!bright && brightWas) {
+                      mc.player.removeEffect(MobEffects.NIGHT_VISION);
+                  }
+                  brightWas = bright;
+
+                  if (ON.contains("Toggle Sprint") && mc.screen == null) mc.options.keySprint.setDown(true);
+              }
+
+              private void hud(GuiGraphics g) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.options.hideGui) return;
+                  List<String> lines = new ArrayList<>();
+                  if (ON.contains("FPS")) lines.add("FPS: " + mc.getFps());
+                  if (ON.contains("CPS")) lines.add("CPS: " + clicks.size());
+                  if (ON.contains("Ping") && mc.getConnection() != null) {
+                      var info = mc.getConnection().getPlayerInfo(mc.player.getUUID());
+                      if (info != null) lines.add("Ping: " + info.getLatency() + " ms");
+                  }
+                  if (ON.contains("Coordinates")) {
+                      lines.add("XYZ: " + mc.player.getBlockX() + " " + mc.player.getBlockY() + " " + mc.player.getBlockZ());
+                  }
+                  if (ON.contains("Direction")) lines.add("Facing: " + mc.player.getDirection().getName());
+                  if (ON.contains("Clock")) lines.add(LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")));
+                  int y = 4;
+                  for (String line : lines) {
+                      g.drawString(mc.font, line, 4, y, 0xFFFFFFFF);
+                      y += 10;
+                  }
+                  if (ON.contains("Keystrokes")) {
+                      int x = g.guiWidth() - 64;
+                      key(g, "W", x + 20, 4, 18, mc.options.keyUp.isDown());
+                      key(g, "A", x, 24, 18, mc.options.keyLeft.isDown());
+                      key(g, "S", x + 20, 24, 18, mc.options.keyDown.isDown());
+                      key(g, "D", x + 40, 24, 18, mc.options.keyRight.isDown());
+                      key(g, "SPACE", x, 44, 58, mc.options.keyJump.isDown());
+                  }
+                  if (ON.contains("Armor HUD")) {
+                      EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST,
+                              EquipmentSlot.LEGS, EquipmentSlot.FEET};
+                      int ay = g.guiHeight() / 2 - 36;
+                      for (EquipmentSlot slot : slots) {
+                          ItemStack stack = mc.player.getItemBySlot(slot);
+                          if (!stack.isEmpty()) {
+                              g.renderItem(stack, g.guiWidth() - 20, ay);
+                              if (stack.isDamageableItem()) {
+                                  String left = String.valueOf(stack.getMaxDamage() - stack.getDamageValue());
+                                  g.drawString(mc.font, left, g.guiWidth() - 24 - mc.font.width(left), ay + 4, 0xFFFFFFFF);
+                              }
+                          }
+                          ay += 18;
+                      }
+                  }
+              }
+
+              private static void key(GuiGraphics g, String text, int x, int y, int w, boolean down) {
+                  g.fill(x, y, x + w, y + 18, down ? 0xCCFFFFFF : 0x88000000);
+                  g.drawCenteredString(Minecraft.getInstance().font, text, x + w / 2, y + 5, down ? 0xFF000000 : 0xFFFFFFFF);
+              }
+
+              private static void drop(Minecraft mc, Screen screen, String label, int x, int y,
+                                       AbstractContainerMenu menu, int from, int to) {
+                  Screens.getButtons(screen).add(Button.builder(Component.literal(label), b -> {
+                      if (mc.player == null || mc.gameMode == null) return;
+                      for (int i = from; i < to; i++) {
+                          if (menu.getSlot(i).hasItem()) {
+                              mc.gameMode.handleInventoryMouseClick(menu.containerId, i, 1, ClickType.THROW, mc.player);
+                          }
+                      }
+                  }).bounds(x, y, 80, 20).build());
+              }
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("myclient.txt");
+              }
+
+              private static void load() {
+                  try {
+                      if (Files.exists(file())) ON.addAll(Files.readAllLines(file()));
+                  } catch (Exception e) {
+                      System.err.println("MyClient could not load settings: " + e);
+                  }
+              }
+
+              static void save() {
+                  try {
+                      Files.write(file(), ON);
+                  } catch (Exception e) {
+                      System.err.println("MyClient could not save settings: " + e);
+                  }
+              }
+
+                      static class Menu extends Screen {
+                  private record Hit(int x, int y, int w, int h, Runnable run) {}
+                  private static final String[] TABS = {"All", "HUD", "PvP", "Other"};
+                  private static final List<String> HUD = List.of("FPS", "CPS", "Ping", "Coordinates",
+                          "Direction", "Clock", "Keystrokes", "Armor HUD");
+                  private static final List<String> PVP = List.of("CPS", "Keystrokes", "Armor HUD",
+                          "Toggle Sprint", "Hitboxes", "NoHurtCam", "Fast XP", "No Crystal Effect", "Tiers",
+                          "Health", "Shield Status");
+                  // moon and bunny logo, drawn in pixels
+                  private static final String[] LOGO = {
+                      "......#..#......", ".....##.##......", ".....##.##......", "...#.##.##......",
+                      "..##.#####......", ".##..#o#o#......", "###..#####......", "###...###.......",
+                      "###..#####......", "###..######.....", "####.######..#..", ".##############.",
+                      "..############..", "....########....", };
+                  private final List<Hit> hits = new ArrayList<>();
+                  private String tab = "All";
+                  private float scroll, scrollTarget;
+                  private long lastFrame = System.nanoTime();
+                  private EditBox search;
+                  private final long opened = System.currentTimeMillis();
+
+                  Menu() {
+                      super(Component.literal("MoonBun Client"));
+                  }
+
+                  private int left() { return 0; }
+                  // 321 x 220 layout drawn at 827 x 566 screen pixels, shrunk if the window is smaller
+                  private float zoom() {
+                      float s = 827f / (321f * (float) minecraft.getWindow().getGuiScale());
+                      return Math.min(s, Math.min(width / 321f, height / 220f));
+                  }
+                  private float offX() { return (width - 321 * zoom()) / 2; }
+                  private float offY() { return (height - 220 * zoom()) / 2; }
+                  private int top() { return 0; }
+
+                  @Override
+                  protected void init() {
+                      search = new EditBox(font, left() + 108, top() + 7, 150, 14, Component.literal("Search"));
+                      search.setHint(Component.literal("Search mods..."));
+                      search.setResponder(s -> scroll = scrollTarget = 0);
+                      addRenderableWidget(search);
+                  }
+
+                  private static String modId(String mod) {
+                      return switch (mod) {
+                          case "JEI" -> "jei";
+                          default -> null;
+                      };
+                  }
+
+                  private static boolean enabled(String mod) {
+                      Minecraft mc = Minecraft.getInstance();
+                      if (modId(mod) != null) return FabricLoader.getInstance().isModLoaded(modId(mod));
+                      if (mod.equals("NoHurtCam")) return mc.options.damageTiltStrength().get() == 0.0;
+                      if (mod.equals("Hitboxes")) {
+                          return mc.debugEntries.isCurrentlyEnabled(DebugScreenEntries.ENTITY_HITBOXES);
+                      }
+                      return ON.contains(mod);
+                  }
+
+                  private static void click(String mod) {
+                      Minecraft mc = Minecraft.getInstance();
+                      if (modId(mod) != null) return;
+                      if (mod.equals("Texture Packs")) {
+                          mc.setScreen(new PackScreen(mc.screen));
+                          return;
+                      }
+                      if (mod.equals("Animations")) {
+                          mc.setScreen(new smoothmoves.Smooth.Config());
+                      } else if (mod.equals("NoHurtCam")) {
+                          mc.options.damageTiltStrength().set(enabled(mod) ? 1.0 : 0.0);
+                          mc.options.save();
+                      } else if (mod.equals("Hitboxes")) {
+                          mc.debugEntries.toggleStatus(DebugScreenEntries.ENTITY_HITBOXES);
+                      } else if (mod.equals("FPS Boost")) {
+                          mc.options.renderDistance().set(6);
+                          mc.options.simulationDistance().set(5);
+                          mc.options.entityShadows().set(false);
+                          mc.options.cloudStatus().set(CloudStatus.OFF);
+                          mc.options.save();
+                      } else {
+                          if (!ON.remove(mod)) ON.add(mod);
+                          save();
+                      }
+                  }
+
+                  private static Item icon(String mod) {
+                      return switch (mod) {
+                          case "Fullbright" -> Items.GLOWSTONE;
+                          case "Drop All" -> Items.DROPPER;
+                          case "Toggle Sprint" -> Items.LEATHER_BOOTS;
+                          case "FPS" -> Items.REDSTONE;
+                          case "CPS" -> Items.STONE_BUTTON;
+                          case "Ping" -> Items.ENDER_PEARL;
+                          case "Coordinates" -> Items.FILLED_MAP;
+                          case "Direction" -> Items.COMPASS;
+                          case "Clock" -> Items.CLOCK;
+                          case "Keystrokes" -> Items.OAK_BUTTON;
+                          case "Armor HUD" -> Items.DIAMOND_CHESTPLATE;
+                          case "Hitboxes" -> Items.TARGET;
+                          case "FPS Boost" -> Items.FIREWORK_ROCKET;
+                          case "JEI" -> Items.CRAFTING_TABLE;
+                          case "NoHurtCam" -> Items.SHIELD;
+                          case "Fast XP" -> Items.EXPERIENCE_BOTTLE;
+                          case "No Crystal Effect" -> Items.END_CRYSTAL;
+                          case "Small Items" -> Items.GOLDEN_APPLE;
+                          case "Block Overlay" -> Items.GRASS_BLOCK;
+                          case "Texture Packs" -> Items.PAINTING;
+                          case "Tiers" -> Items.NETHERITE_SWORD;
+                          case "Health" -> Items.APPLE;
+                          case "Shield Status" -> Items.IRON_AXE;
+                          default -> Items.ARMOR_STAND;
+                      };
+                  }
+
+                  private void small(GuiGraphics g, String text, int cx, int y, int color) {
+                      g.pose().pushMatrix();
+                      g.pose().translate(cx, y);
+                      g.pose().scale(0.75f, 0.75f);
+                      g.drawCenteredString(font, text, 0, 0, color);
+                      g.pose().popMatrix();
+                  }
+
+                  private void button(GuiGraphics g, String text, int x, int y, int w, boolean active, Runnable run) {
+                      g.fill(x, y, x + w, y + 14, active ? 0xFF8B5CF6 : 0xFF23232D);
+                      small(g, text, x + w / 2, y + 4, 0xFFFFFFFF);
+                      hits.add(new Hit(x, y, w, 14, run));
+                  }
+
+                  private void logo(GuiGraphics g, int x, int y) {
+                      for (int row = 0; row < LOGO.length; row++) {
+                          for (int col = 0; col < 16; col++) {
+                              char c = LOGO[row].charAt(col);
+                              if (c != '.') {
+                                  g.fill(x + col * 2, y + row * 2, x + col * 2 + 2, y + row * 2 + 2,
+                                          c == 'o' ? 0xFF8B5CF6 : 0xFFF5E9FF);
+                              }
+                          }
+                      }
+                  }
+
+                  @Override
+                  public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                      hits.clear();
+                      float s = zoom();
+                      mouseX = (int) ((mouseX - offX()) / s);
+                      mouseY = (int) ((mouseY - offY()) / s);
+                      g.pose().pushMatrix();
+                      g.pose().translate(offX(), offY());
+                      g.pose().scale(s, s);
+                      long time = System.currentTimeMillis() - opened;
+                      if (time < 700) {
+                          // first the logo pops in
+                          float p = Math.min(1f, time / 350f);
+                          float grow = 1f - (1f - p) * (1f - p) * (1f - p);
+                          g.pose().translate(160f, 100f);
+                          g.pose().scale(grow * 3f, grow * 3f);
+                          logo(g, -16, -14);
+                          g.drawCenteredString(font, "MoonBun", 0, 18, 0xFFC4B5FD);
+                          g.pose().popMatrix();
+                          return;
+                      }
+                      // then the menu eases open
+                      float q = Math.min(1f, (time - 700) / 300f);
+                      float ease = 0.85f + 0.15f * (1f - (1f - q) * (1f - q) * (1f - q));
+                      g.pose().translate(160.5f * (1 - ease), 110f * (1 - ease));
+                      g.pose().scale(ease, ease);
+                      int x = left(), y = top();
+                      g.fill(x, y, x + 321, y + 220, 0xEE0F0F14);
+                      g.fill(x, y, x + 52, y + 220, 0xFF15151C);
+                      logo(g, x + 10, y + 6);
+                      small(g, "MoonBun", x + 26, y + 38, 0xFFC4B5FD);
+                      button(g, "Mods", x + 4, y + 56, 44, true, () -> {});
+                      button(g, "Animate", x + 4, y + 74, 44, false, () -> click("Animations"));
+                      button(g, "Settings", x + 4, y + 200, 44, false,
+                              () -> minecraft.setScreen(new OptionsScreen(this, minecraft.options)));
+                      g.drawString(font, "Mods", x + 62, y + 10, 0xFFFFFFFF);
+                      button(g, "Reset", x + 264, y + 7, 26, false, () -> {
+                          ON.clear();
+                          save();
+                      });
+                      button(g, "X", x + 294, y + 7, 14, false, this::onClose);
+
+                      List<String> shown = new ArrayList<>();
+                      String find = search.getValue().toLowerCase(Locale.ROOT);
+                      for (String mod : MODS) {
+                          boolean match = tab.equals("All") || tab.equals("HUD") && HUD.contains(mod)
+                                  || tab.equals("PvP") && PVP.contains(mod)
+                                  || tab.equals("Other") && !HUD.contains(mod) && !PVP.contains(mod);
+                          if (match && mod.toLowerCase(Locale.ROOT).contains(find)) shown.add(mod);
+                      }
+                      int totalRows = (shown.size() + 3) / 4;
+                      int viewTop = y + 28, viewBottom = y + 180;
+                      float maxScroll = Math.max(0, totalRows * 52 - 4 - 152);
+                      scrollTarget = Math.max(0, Math.min(scrollTarget, maxScroll));
+                      long now = System.nanoTime();
+                      float dt = Math.min(0.1f, (now - lastFrame) / 1e9f);
+                      lastFrame = now;
+                      scroll += (scrollTarget - scroll) * (1f - (float) Math.exp(-14f * dt));
+                      g.enableScissor(x + 56, viewTop, x + 312, viewBottom);
+                      for (int i = 0; i < shown.size(); i++) {
+                          String mod = shown.get(i);
+                          int cx = x + 56 + (i % 4) * 64;
+                          int cy = viewTop + (i / 4) * 52 - Math.round(scroll);
+                          if (cy + 48 <= viewTop || cy >= viewBottom) continue;
+                          int hitTop = Math.max(cy, viewTop), hitBottom = Math.min(cy + 48, viewBottom);
+                          boolean hover = mouseX >= cx && mouseX < cx + 60 && mouseY >= hitTop && mouseY < hitBottom;
+                          g.fill(cx, cy, cx + 60, cy + 48, hover ? 0xFF2C2C3A : 0xFF1C1C26);
+                          g.fill(cx, cy + 34, cx + 60, cy + 48, enabled(mod) ? 0xFF8B5CF6 : 0xFF2A2A35);
+                          g.renderItem(new ItemStack(icon(mod)), cx + 22, cy + 9);
+                          small(g, mod, cx + 30, cy + 38, 0xFFFFFFFF);
+                          hits.add(new Hit(cx, hitTop, 60, hitBottom - hitTop, () -> click(mod)));
+                      }
+                      g.disableScissor();
+                      if (maxScroll > 0) {
+                          int bar = Math.max(16, (int) (152 * 152 / (152 + maxScroll)));
+                          int barY = viewTop + (int) ((152 - bar) * Math.min(1f, scroll / maxScroll));
+                          g.fill(x + 314, viewTop, x + 316, viewBottom, 0xFF23232D);
+                          g.fill(x + 314, barY, x + 316, barY + bar, 0xFF8B5CF6);
+                      }
+                      for (int i = 0; i < TABS.length; i++) {
+                          String name = TABS[i];
+                          button(g, name, x + 84 + i * 50, y + 186, 46, tab.equals(name), () -> {
+                              tab = name;
+                              scroll = scrollTarget = 0;
+                          });
+                      }
+                      small(g, "Use mouse wheel to scroll", x + 182, y + 207, 0xFFAAAAAA);
+                      super.render(g, mouseX, mouseY, delta);
+                      g.pose().popMatrix();
+                  }
+
+                  @Override
+                  public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
+                      event = new MouseButtonEvent((event.x() - offX()) / zoom(),
+                              (event.y() - offY()) / zoom(), event.buttonInfo());
+                      if (super.mouseClicked(event, doubled)) return true;
+                      if (System.currentTimeMillis() - opened < 1000) return false;
+                      for (Hit hit : List.copyOf(hits)) {
+                          // event is already in menu coordinates
+                          if (event.x() >= hit.x() && event.x() < hit.x() + hit.w()
+                                  && event.y() >= hit.y() && event.y() < hit.y() + hit.h()) {
+                              hit.run().run();
+                              return true;
+                          }
+                      }
+                      return false;
+                  }
+
+                  @Override
+                  public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+                      float s = zoom();
+                      double localX = (mouseX - offX()) / s;
+                      double localY = (mouseY - offY()) / s;
+                      if (localX >= 56 && localX <= 312 && localY >= 28 && localY <= 180 && scrollY != 0) {
+                          scrollTarget = Math.max(0, scrollTarget - (float) scrollY * 26f);
+                          return true;
+                      }
+                      return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+                  }
+
+                  @Override
+                  public boolean isPauseScreen() {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+          mkdir -p src/main/java/myclient/mixin
+
+          cat > src/main/resources/moonbun.mixins.json << 'EOF'
+          {
+            "required": false,
+            "package": "myclient.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["LoadingMixin", "ItemMixin", "OutlineMixin", "SkyMixin", "TitleLogoMixin", "TierMixin",
+                       "MinecraftMixin", "CrystalEffectMixin", "TabTierMixin", "ShieldSoundMixin"],
+            "injectors": { "defaultRequire": 0 }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/MinecraftMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.MyClient;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.world.item.Items;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Minecraft.class)
+          public abstract class MinecraftMixin {
+              @Shadow private int rightClickDelay;
+
+              @Inject(method = "tick", at = @At("HEAD"))
+              private void moonbun$fastXp(CallbackInfo ci) {
+                  Minecraft mc = (Minecraft) (Object) this;
+                  if (MyClient.ON.contains("Fast XP")
+                          && mc.player != null
+                          && mc.screen == null
+                          && mc.options.keyUse.isDown()
+                          && (mc.player.getMainHandItem().is(Items.EXPERIENCE_BOTTLE)
+                              || mc.player.getOffhandItem().is(Items.EXPERIENCE_BOTTLE))) {
+                      rightClickDelay = 0;
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/CrystalEffectMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.MyClient;
+          import net.minecraft.client.multiplayer.ClientLevel;
+          import net.minecraft.core.particles.ParticleOptions;
+          import net.minecraft.core.particles.ParticleTypes;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientLevel.class)
+          public class CrystalEffectMixin {
+              @Inject(method = "addParticle(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V",
+                      at = @At("HEAD"), cancellable = true)
+              private void moonbun$hideExplosion(ParticleOptions particle, double x, double y, double z,
+                      double vx, double vy, double vz, CallbackInfo ci) {
+                  if (MyClient.ON.contains("No Crystal Effect")
+                          && (particle.getType() == ParticleTypes.EXPLOSION
+                              || particle.getType() == ParticleTypes.EXPLOSION_EMITTER)) {
+                      ci.cancel();
+                  }
+              }
+
+              @Inject(method = "addParticle(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDDDD)V",
+                      at = @At("HEAD"), cancellable = true)
+              private void moonbun$hideImportantExplosion(ParticleOptions particle, boolean overrideLimiter,
+                      boolean alwaysShow, double x, double y, double z, double vx, double vy, double vz,
+                      CallbackInfo ci) {
+                  if (MyClient.ON.contains("No Crystal Effect")
+                          && (particle.getType() == ParticleTypes.EXPLOSION
+                              || particle.getType() == ParticleTypes.EXPLOSION_EMITTER)) {
+                      ci.cancel();
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/LoadingMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.LoadingOverlay;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(LoadingOverlay.class)
+          public class LoadingMixin {
+              // drawn with blocks because fonts are not ready during the first load
+              @Inject(method = "render", at = @At("TAIL"))
+              private void moonbun(GuiGraphics g, int mouseX, int mouseY, float delta, CallbackInfo ci) {
+                  String[][] letters = {
+                      {"10001", "11011", "10101", "10001", "10001"}, // M
+                      {"01110", "10001", "10001", "10001", "01110"}, // O
+                      {"01110", "10001", "10001", "10001", "01110"}, // O
+                      {"10001", "11001", "10101", "10011", "10001"}, // N
+                      {"11110", "10001", "11110", "10001", "11110"}, // B
+                      {"10001", "10001", "10001", "10001", "01110"}, // U
+                      {"10001", "11001", "10101", "10011", "10001"}  // N
+                  };
+                  g.fill(0, 0, g.guiWidth(), g.guiHeight(), 0xFF101820);
+                  int s = Math.max(2, g.guiWidth() / 70);
+                  int x = (g.guiWidth() - 41 * s) / 2;
+                  int y = (g.guiHeight() - 5 * s) / 2;
+                  for (int i = 0; i < letters.length; i++) {
+                      for (int row = 0; row < 5; row++) {
+                          for (int col = 0; col < 5; col++) {
+                              if (letters[i][row].charAt(col) == '1') {
+                                  int px = x + (i * 6 + col) * s;
+                                  int py = y + row * s;
+                                  g.fill(px, py, px + s, py + s, 0xFF55DDFF);
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          D=src/main/java/smoothmoves
+          mkdir -p $D/mixin
+          cat > src/main/resources/smoothmoves.mixins.json << 'EOF'
+          {"required":true,"package":"smoothmoves.mixin","compatibilityLevel":"JAVA_21",
+           "client":["StateMixin","ExtractMixin","ModelMixin"],"injectors":{"defaultRequire":1}}
+          EOF
+          cat > $D/Holder.java << 'EOF'
+          package smoothmoves;
+          public interface Holder {
+              float[] sm$get();
+              void sm$set(float[] pose);
+          }
+          EOF
+          cat > $D/mixin/StateMixin.java << 'EOF'
+          package smoothmoves.mixin;
+          import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+          import org.spongepowered.asm.mixin.*;
+          import smoothmoves.Holder;
+
+          @Mixin(AvatarRenderState.class)
+          public class StateMixin implements Holder {
+              @Unique private float[] sm$pose;
+              public float[] sm$get() { return sm$pose; }
+              public void sm$set(float[] p) { sm$pose = p; }
+          }
+          EOF
+          cat > $D/mixin/ExtractMixin.java << 'EOF'
+          package smoothmoves.mixin;
+          import net.minecraft.client.renderer.entity.player.AvatarRenderer;
+          import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+          import net.minecraft.world.entity.Avatar;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import smoothmoves.*;
+
+          @Mixin(AvatarRenderer.class)
+          public class ExtractMixin {
+              @Inject(method = "extractRenderState(Lnet/minecraft/world/entity/Avatar;Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;F)V", at = @At("TAIL"))
+              private void sm$extract(Avatar e, AvatarRenderState state, float partial, CallbackInfo ci) {
+                  ((Holder) state).sm$set(Poses.update(e, partial));
+              }
+          }
+          EOF
+          cat > $D/mixin/ModelMixin.java << 'EOF'
+          package smoothmoves.mixin;
+          import net.minecraft.client.model.HumanoidModel;
+          import net.minecraft.client.model.geom.ModelPart;
+          import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
+          import net.minecraft.util.Mth;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import smoothmoves.Holder;
+
+          @Mixin(HumanoidModel.class)
+          public class ModelMixin {
+              @Shadow @Final public ModelPart head, body, rightArm, leftArm, rightLeg, leftLeg;
+
+              @Inject(method = "setupAnim(Lnet/minecraft/client/renderer/entity/state/HumanoidRenderState;)V", at = @At("TAIL"))
+              private void sm$pose(HumanoidRenderState state, CallbackInfo ci) {
+                  if (!(state instanceof Holder h) || h.sm$get() == null) return;
+                  float[] p = h.sm$get();
+                  sm$arm(rightArm, p, 0);
+                  sm$arm(leftArm, p, 4);
+                  body.yRot += p[8];
+                  float c = p[10];
+                  if (c > 0.01f) {
+                      float swing = Mth.sin(p[11]) * 0.35f;
+                      rightLeg.xRot = Mth.lerp(c, rightLeg.xRot, swing);
+                      leftLeg.xRot = Mth.lerp(c, leftLeg.xRot, -swing);
+                      rightLeg.zRot = Mth.lerp(c, rightLeg.zRot, 0.15f);
+                      leftLeg.zRot = Mth.lerp(c, leftLeg.zRot, -0.15f);
+                  }
+              }
+
+              @Unique
+              private void sm$arm(ModelPart arm, float[] p, int i) {
+                  float w = p[i + 3];
+                  if (w < 0.01f) return;
+                  arm.xRot = Mth.lerp(w, arm.xRot, p[i] + head.xRot * p[9]);
+                  arm.yRot = Mth.lerp(w, arm.yRot, p[i + 1] + head.yRot * p[9]);
+                  arm.zRot = Mth.lerp(w, arm.zRot, p[i + 2]);
+              }
+          }
+          EOF
+          cat > $D/Poses.java << 'EOF'
+          package smoothmoves;
+          import java.util.*;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.*;
+          import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+          import net.minecraft.world.item.*;
+
+          public class Poses {
+              private static final Map<Avatar, float[]> CURRENT = new WeakHashMap<>();
+              private static final Map<Avatar, Long> TIMES = new WeakHashMap<>();
+
+              public static float[] update(Avatar e, float partial) {
+                  float[] t = target(e, partial);
+                  float[] c = CURRENT.computeIfAbsent(e, k -> new float[12]);
+                  long now = System.nanoTime();
+                  float dt = Math.min(0.1f, (now - TIMES.getOrDefault(e, now)) / 1e9f);
+                  TIMES.put(e, now);
+                  float k = Smooth.on("Smooth Transitions") ? 1f - (float) Math.exp(-14f * dt) : 1f;
+                  for (int i = 0; i < 11; i++) {
+                      // an arm that is fading out keeps its last angles
+                      boolean fading = i < 8 && i % 4 != 3 && t[(i / 4) * 4 + 3] == 0;
+                      if (!fading) c[i] += (t[i] - c[i]) * k;
+                  }
+                  c[11] = t[11];
+                  return c.clone();
+              }
+
+              // y is inward, z is outward, mirrored for the left arm
+              private static void arm(float[] p, boolean right, float x, float y, float z) {
+                  int i = right ? 0 : 4;
+                  p[i] = x;
+                  p[i + 1] = right ? -y : y;
+                  p[i + 2] = right ? z : -z;
+                  p[i + 3] = 1;
+              }
+
+              private static float[] target(Avatar e, float partial) {
+                  float[] p = new float[12];
+                  float age = e.tickCount + partial;
+                  boolean main = e.getMainArm() == HumanoidArm.RIGHT;
+                  if (e.isSleeping() || e.isFallFlying() || e.isSwimming() && e.isInWater()) return p;
+
+                  if (e.getVehicle() instanceof AbstractBoat boat) {
+                      if (Smooth.on("Boat Rowing") && boat.getPassengers().indexOf(e) == 0) {
+                          for (int side = 0; side < 2; side++) {
+                              float s = Mth.sin(boat.getRowingTime(side, partial));
+                              arm(p, side == 1, -1.0f + s * 0.45f, 0.15f, 0.1f);
+                          }
+                          return p;
+                      }
+                  } else if (e.getVehicle() instanceof LivingEntity mount && Smooth.on("Horse Riding")) {
+                      float speed = (float) Math.min(1, mount.getDeltaMovement().horizontalDistance() * 4);
+                      float bob = Mth.sin(age * 0.6f) * 0.1f * speed;
+                      arm(p, true, -0.85f + bob, 0.3f, 0);
+                      arm(p, false, -0.85f + bob, 0.3f, 0);
+                  }
+
+                  if (e.onClimbable() && !e.onGround() && Smooth.on("Ladder Climbing")) {
+                      float s = Mth.sin((float) e.getY(partial) * 4f) * 0.65f;
+                      arm(p, true, -2.2f + s, 0.1f, 0.05f);
+                      arm(p, false, -2.2f - s, 0.1f, 0.05f);
+                      return p;
+                  }
+                  if (e.isVisuallyCrawling() && Smooth.on("Crawling")) {
+                      p[11] = e.walkAnimation.position(partial) * 0.9f;
+                      float s = Mth.sin(p[11]) * 0.5f;
+                      arm(p, true, -2.6f + s, 0.1f, 0.35f);
+                      arm(p, false, -2.6f - s, 0.1f, 0.35f);
+                      p[10] = 1;
+                      return p;
+                  }
+
+                  if (e.isUsingItem()) {
+                      boolean right = (e.getUsedItemHand() == InteractionHand.MAIN_HAND) == main;
+                      String use = e.getUseItem().getUseAnimation().name();
+                      if ((use.equals("EAT") || use.equals("DRINK")) && Smooth.on("Eating & Drinking")) {
+                          float x = use.equals("EAT") ? -1.45f + Mth.sin(age * 2.2f) * 0.08f : -1.75f;
+                          arm(p, right, x, 0.6f, 0);
+                          return p;
+                      }
+                      if (use.equals("BLOCK") && Smooth.on("Shield Blocking")) {
+                          arm(p, right, -1.1f, 0.65f, 0);
+                          p[8] = right ? -0.25f : 0.25f;
+                          return p;
+                      }
+                      if ((use.equals("BOW") || use.equals("CROSSBOW")) && Smooth.on("Bow & Crossbow")) {
+                          if (use.equals("BOW")) {
+                              arm(p, right, -1.57f, 0.1f, 0);
+                              arm(p, !right, -1.5f, 0.55f, 0);
+                          } else {
+                              float pull = Math.min(1f, e.getTicksUsingItem() / 25f);
+                              arm(p, right, -0.95f, 0.75f, 0);
+                              arm(p, !right, -1.3f + pull * 0.4f, 0.85f - pull * 0.45f, 0);
+                          }
+                          p[9] = 1;
+                          return p;
+                      }
+                  }
+                  if (e.swinging) return p;
+
+                  for (InteractionHand hand : InteractionHand.values()) {
+                      ItemStack s = e.getItemInHand(hand);
+                      if (s.isEmpty()) continue;
+                      boolean right = (hand == InteractionHand.MAIN_HAND) == main;
+                      String id = BuiltInRegistries.ITEM.getKey(s.getItem()).getPath();
+                      if (s.is(Items.CROSSBOW) && CrossbowItem.isCharged(s) && Smooth.on("Bow & Crossbow")) {
+                          arm(p, right, -1.5f, 0.3f, 0);
+                          arm(p, !right, -1.45f, 0.65f, 0);
+                          p[9] = 1;
+                          return p;
+                      }
+                      if (s.is(Items.FILLED_MAP) && Smooth.on("Map Holding")) {
+                          arm(p, right, -1.15f, 0.35f, 0);
+                          if (hand == InteractionHand.MAIN_HAND && e.getOffhandItem().isEmpty()) {
+                              arm(p, !right, -1.15f, 0.35f, 0);
+                          }
+                          return p;
+                      }
+                      if ((id.equals("compass") || id.equals("recovery_compass") || id.equals("clock"))
+                              && Smooth.on("Compass & Clock")) {
+                          arm(p, right, -1.6f, 0.45f, 0);
+                          p[9] = 0.5f;
+                      } else if ((id.endsWith("lantern")) && !id.equals("sea_lantern")
+                              && !id.equals("jack_o_lantern") && Smooth.on("Lantern Holding")) {
+                          arm(p, right, -1.05f + Mth.sin(age * 0.08f) * 0.04f, 0, 0.12f);
+                      }
+                  }
+                  return p;
+              }
+          }
+          EOF
+          cat > $D/Smooth.java << 'EOF'
+          package smoothmoves;
+          import java.nio.file.*;
+          import java.util.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.screen.v1.*;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.PauseScreen;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+
+          public class Smooth implements ClientModInitializer {
+              static final String[] NAMES = {"Eating & Drinking", "Map Holding", "Shield Blocking",
+                      "Bow & Crossbow", "Boat Rowing", "Horse Riding", "Ladder Climbing", "Crawling",
+                      "Lantern Holding", "Compass & Clock", "Smooth Transitions"};
+              private static final Set<String> OFF = new HashSet<>();
+
+              static boolean on(String name) { return !OFF.contains(name); }
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("smoothmoves.txt");
+              }
+
+              @Override
+              public void onInitializeClient() {
+                  try {
+                      if (Files.exists(file())) OFF.addAll(Files.readAllLines(file()));
+                  } catch (Exception e) {
+                      System.err.println("Smooth Moves could not load settings: " + e);
+                  }
+                  ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
+                      if (screen instanceof PauseScreen) {
+                          Screens.getButtons(screen).add(Button.builder(Component.literal("Animations"),
+                                  b -> client.setScreen(new Config())).bounds(width - 84, 4, 80, 20).build());
+                      }
+                  });
+              }
+
+              public static class Config extends Screen {
+                  public Config() { super(Component.literal("Smooth Moves")); }
+
+                  @Override
+                  protected void init() {
+                      for (int i = 0; i < NAMES.length; i++) {
+                          String n = NAMES[i];
+                          addRenderableWidget(Button.builder(label(n), b -> {
+                              if (!OFF.remove(n)) OFF.add(n);
+                              try {
+                                  Files.write(file(), OFF);
+                              } catch (Exception e) {
+                                  System.err.println("Smooth Moves could not save settings: " + e);
+                              }
+                              b.setMessage(label(n));
+                          }).bounds(width / 2 - 154 + (i % 2) * 158, 20 + (i / 2) * 24, 150, 20).build());
+                      }
+                  }
+
+                  private static Component label(String n) {
+                      return Component.literal(n + (on(n) ? ": ON" : ": OFF"));
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/ItemMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import myclient.MyClient;
+          import net.minecraft.client.renderer.ItemInHandRenderer;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.item.ItemDisplayContext;
+          import net.minecraft.world.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ItemInHandRenderer.class)
+          public class ItemMixin {
+              @Inject(method = "renderItem", at = @At("HEAD"))
+              private void moonbun$shrink(LivingEntity e, ItemStack stack, ItemDisplayContext context,
+                      PoseStack pose, SubmitNodeCollector collector, int light, CallbackInfo ci) {
+                  pose.pushPose();
+                  if (MyClient.ON.contains("Small Items")) pose.scale(0.6f, 0.6f, 0.6f);
+              }
+
+              @Inject(method = "renderItem", at = @At("RETURN"))
+              private void moonbun$restore(LivingEntity e, ItemStack stack, ItemDisplayContext context,
+                      PoseStack pose, SubmitNodeCollector collector, int light, CallbackInfo ci) {
+                  pose.popPose();
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/OutlineMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.MyClient;
+          import net.minecraft.client.renderer.LevelRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          @Mixin(LevelRenderer.class)
+          public class OutlineMixin {
+              @ModifyVariable(method = "renderHitOutline", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+              private int moonbun$color(int color) {
+                  return MyClient.ON.contains("Block Overlay") ? 0xFF8B5CF6 : color;
+              }
+
+              @ModifyVariable(method = "renderHitOutline", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+              private float moonbun$width(float width) {
+                  return MyClient.ON.contains("Block Overlay") ? width * 2.5f : width;
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/SkyMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Screen.class)
+          public class SkyMixin {
+              @Inject(method = "renderPanorama", at = @At("HEAD"), cancellable = true)
+              private void moonbun$night(GuiGraphics g, float delta, CallbackInfo ci) {
+                  int w = g.guiWidth(), h = g.guiHeight();
+                  g.fillGradient(0, 0, w, h, 0xFF070B1F, 0xFF2A1F55);
+                  long time = System.currentTimeMillis();
+                  java.util.Random random = new java.util.Random(7);
+                  for (int i = 0; i < 140; i++) {
+                      int x = random.nextInt(w), y = random.nextInt(h);
+                      boolean dim = (time / 600 + i) % 9 == 0;
+                      g.fill(x, y, x + 1, y + 1, dim ? 0x66FFFFFF : 0xFFFFFFFF);
+                  }
+                  int r = Math.max(24, h / 5);
+                  int cx = w / 6, cy = h / 3;
+                  // soft pulsing glow
+                  int pulse = (int) (Math.sin(time / 900.0) * 3);
+                  for (int ring = 3; ring >= 1; ring--) {
+                      int gr = r + ring * 5 + pulse;
+                      for (int dy = -gr; dy <= gr; dy++) {
+                          int half = (int) Math.sqrt(gr * gr - dy * dy);
+                          g.fill(cx - half, cy + dy, cx + half, cy + dy + 1, 0x14F4EFD0);
+                      }
+                  }
+                  for (int dy = -r; dy <= r; dy++) {
+                      int half = (int) Math.sqrt(r * r - dy * dy);
+                      g.fill(cx - half, cy + dy, cx + half, cy + dy + 1, 0xFFF4EFD0);
+                  }
+                  String[] bunny = {
+                      "....##.##...", "....##.##...", "....##.##...", "....##.##...",
+                      "....#####...", "...##.###...", "...######...", "....####....",
+                      "..#######...", ".#########..", "##########..", "###########.",
+                      ".####..####."};
+                  int s = Math.max(1, r / 10);
+                  for (int row = 0; row < bunny.length; row++) {
+                      for (int col = 0; col < 12; col++) {
+                          if (bunny[row].charAt(col) == '#') {
+                              int hop = (int) (Math.abs(Math.sin(time / 450.0)) * s * 2);
+                          int x = cx - 6 * s + col * s, y = cy - 6 * s + row * s - hop;
+                              g.fill(x, y, x + s, y + s, 0xFF8A82A8);
+                          }
+                      }
+                  }
+                  // shooting star every four seconds
+                  long cycle = time / 4000;
+                  float part = (time % 4000) / 900f;
+                  if (part < 1f) {
+                      java.util.Random shot = new java.util.Random(cycle);
+                      int startX = w / 3 + shot.nextInt(Math.max(1, w / 2));
+                      int startY = shot.nextInt(Math.max(1, h / 4));
+                      for (int i = 0; i < 14; i++) {
+                          int x = startX + (int) (part * w / 4) - i * 3;
+                          int y = startY + (int) (part * h / 5) - i * 2;
+                          g.fill(x, y, x + 2, y + 2, ((255 - i * 18) << 24) | 0xFFFFFF);
+                      }
+                  }
+                  // drifting clouds
+                  for (int i = 0; i < 4; i++) {
+                      int span = w + 120;
+                      int x = (int) ((time / (60 + i * 25) + i * span / 4) % span) - 90;
+                      int y = h / 8 + i * h / 7;
+                      g.fill(x, y, x + 70, y + 8, 0x22B8A8F0);
+                      g.fill(x + 14, y - 6, x + 50, y, 0x22B8A8F0);
+                  }
+                  // rolling dark hills
+                  for (int x = 0; x < w; x += 4) {
+                      int top = h - h / 7 - (int) (Math.sin(x / 55.0) * h / 30);
+                      g.fill(x, top, x + 4, h, 0xFF0B0E1A);
+                  }
+                  ci.cancel();
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/TitleLogoMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.LogoRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(LogoRenderer.class)
+          public class TitleLogoMixin {
+              @Inject(method = "renderLogo(Lnet/minecraft/client/gui/GuiGraphics;IFI)V",
+                      at = @At("HEAD"), cancellable = true)
+              private void moonbun$logo(GuiGraphics g, int width, float alpha, int top, CallbackInfo ci) {
+                  String[][] letters = {
+                      {"10001", "11011", "10101", "10001", "10001"},
+                      {"01110", "10001", "10001", "10001", "01110"},
+                      {"01110", "10001", "10001", "10001", "01110"},
+                      {"10001", "11001", "10101", "10011", "10001"},
+                      {"11110", "10001", "11110", "10001", "11110"},
+                      {"10001", "10001", "10001", "10001", "01110"},
+                      {"10001", "11001", "10101", "10011", "10001"}
+                  };
+                  int s = 6;
+                  int left = width / 2 - 41 * s / 2;
+                  int a = Math.max(0, Math.min(255, (int) (alpha * 255))) << 24;
+                  // shadow first, then the letters
+                  for (int pass = 0; pass < 2; pass++) {
+                      int shift = pass == 0 ? 3 : 0;
+                      int color = a | (pass == 0 ? 0x3B2A6B : 0xD8CCFF);
+                      for (int i = 0; i < letters.length; i++) {
+                          for (int row = 0; row < 5; row++) {
+                              for (int col = 0; col < 5; col++) {
+                                  if (letters[i][row].charAt(col) == '1') {
+                                      int x = left + (i * 6 + col) * s + shift;
+                                      int y = top + 4 + row * s + shift;
+                                      g.fill(x, y, x + s, y + s, color);
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  ci.cancel();
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/PackScreen.java << 'EOF'
+          package myclient;
+
+          import com.google.gson.*;
+          import java.net.URI;
+          import java.net.URLEncoder;
+          import java.net.http.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import java.util.*;
+          import java.util.concurrent.CompletableFuture;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.gui.screens.packs.PackSelectionScreen;
+          import net.minecraft.network.chat.Component;
+
+          public class PackScreen extends Screen {
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .followRedirects(HttpClient.Redirect.NORMAL).build();
+              private final Screen parent;
+              private final List<String[]> results = new ArrayList<>();
+              private String query = "";
+              private String status = "Type a name and press Search";
+              private boolean busy;
+
+              public PackScreen(Screen parent) {
+                  super(Component.literal("MoonBun Texture Packs"));
+                  this.parent = parent;
+              }
+
+              @Override
+              protected void init() {
+                  int x = width / 2 - 150;
+                  EditBox box = new EditBox(font, x, 24, 236, 18, Component.literal("Search"));
+                  box.setValue(query);
+                  box.setResponder(s -> query = s);
+                  addRenderableWidget(box);
+                  add("Search", x + 240, 23, 60, this::search);
+                  for (int i = 0; i < results.size(); i++) {
+                      String[] pack = results.get(i);
+                      add("Install", x + 240, 50 + i * 22, 60, () -> install(pack));
+                  }
+                  add("My Packs", x, height - 28, 146, () -> minecraft.setScreen(new PackSelectionScreen(
+                          minecraft.getResourcePackRepository(), repo -> {
+                              minecraft.options.updateResourcePacks(repo);
+                              minecraft.setScreen(this);
+                          }, minecraft.getResourcePackDirectory(), Component.literal("Resource Packs"))));
+                  add("Back", x + 154, height - 28, 146, this::onClose);
+              }
+
+              private void add(String text, int x, int y, int w, Runnable run) {
+                  addRenderableWidget(Button.builder(Component.literal(text), b -> run.run())
+                          .bounds(x, y, w, 20).build());
+              }
+
+              private static String enc(String s) {
+                  return URLEncoder.encode(s, StandardCharsets.UTF_8);
+              }
+
+              private static HttpRequest request(String url) {
+                  return HttpRequest.newBuilder(URI.create(url)).header("User-Agent", "MoonBunClient/1.9").build();
+              }
+
+              private static JsonElement json(String url) throws Exception {
+                  HttpResponse<String> response = HTTP.send(request(url), HttpResponse.BodyHandlers.ofString());
+                  if (response.statusCode() != 200) throw new Exception("Modrinth error " + response.statusCode());
+                  return JsonParser.parseString(response.body());
+              }
+
+              private interface Job {
+                  String run() throws Exception;
+              }
+
+              // network work happens off the game thread
+              private void work(String message, Job job) {
+                  if (busy) return;
+                  busy = true;
+                  status = message;
+                  CompletableFuture.runAsync(() -> {
+                      String done;
+                      try {
+                          done = job.run();
+                      } catch (Exception e) {
+                          done = "Failed: " + e.getMessage();
+                      }
+                      String text = done;
+                      minecraft.execute(() -> {
+                          busy = false;
+                          status = text;
+                          if (minecraft.screen == this) rebuildWidgets();
+                      });
+                  });
+              }
+
+              private void search() {
+                  String wanted = query;
+                  work("Searching...", () -> {
+                      String facets = "[[\"project_type:resourcepack\"],[\"versions:1.21.11\"]]";
+                      JsonArray hits = json("https://api.modrinth.com/v2/search?limit=6&query=" + enc(wanted)
+                              + "&facets=" + enc(facets)).getAsJsonObject().getAsJsonArray("hits");
+                      List<String[]> found = new ArrayList<>();
+                      for (JsonElement hit : hits) {
+                          JsonObject o = hit.getAsJsonObject();
+                          found.add(new String[] {o.get("project_id").getAsString(), o.get("title").getAsString()});
+                      }
+                      minecraft.execute(() -> {
+                          results.clear();
+                          results.addAll(found);
+                      });
+                      return found.isEmpty() ? "Nothing found" : "Results from Modrinth";
+                  });
+              }
+
+              private void install(String[] pack) {
+                  Path folder = minecraft.getResourcePackDirectory();
+                  work("Downloading...", () -> {
+                      JsonArray versions = json("https://api.modrinth.com/v2/project/" + pack[0]
+                              + "/version?game_versions=" + enc("[\"1.21.11\"]")).getAsJsonArray();
+                      if (versions.isEmpty()) return "No 1.21.11 version";
+                      JsonArray files = versions.get(0).getAsJsonObject().getAsJsonArray("files");
+                      JsonObject file = files.get(0).getAsJsonObject();
+                      for (JsonElement f : files) {
+                          if (f.getAsJsonObject().get("primary").getAsBoolean()) file = f.getAsJsonObject();
+                      }
+                      String name = Path.of(file.get("filename").getAsString()).getFileName().toString();
+                      if (!name.endsWith(".zip")) return "That file is not a zip pack";
+                      Path temp = folder.resolve(name + ".part");
+                      HttpResponse<Path> response = HTTP.send(request(file.get("url").getAsString()),
+                              HttpResponse.BodyHandlers.ofFile(temp));
+                      if (response.statusCode() != 200) {
+                          Files.deleteIfExists(temp);
+                          return "Download failed";
+                      }
+                      Files.move(temp, folder.resolve(name), StandardCopyOption.REPLACE_EXISTING);
+                      return "Installed! Turn it on in My Packs";
+                  });
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                  super.render(g, mouseX, mouseY, delta);
+                  g.drawCenteredString(font, title, width / 2, 8, 0xFFC4B5FD);
+                  for (int i = 0; i < results.size(); i++) {
+                      g.drawString(font, font.plainSubstrByWidth(results.get(i)[1], 232),
+                              width / 2 - 148, 56 + i * 22, 0xFFFFFFFF);
+                  }
+                  g.drawCenteredString(font, status, width / 2, height - 40, 0xFFAAAAAA);
+              }
+
+              @Override
+              public void onClose() {
+                  minecraft.setScreen(parent);
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/Tiers.java << 'EOF'
+          package myclient;
+
+          import com.google.gson.*;
+          import java.net.URI;
+          import java.net.http.*;
+          import java.time.Duration;
+          import java.util.*;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          public class Tiers {
+              private static final HttpClient HTTP = HttpClient.newHttpClient();
+              // empty text means unranked or still loading
+              private static final Map<UUID, String> CACHE = new ConcurrentHashMap<>();
+              private static final java.util.concurrent.atomic.AtomicInteger RUNNING =
+                      new java.util.concurrent.atomic.AtomicInteger();
+              private static volatile long pausedUntil;
+
+              public static String get(UUID id) {
+                  if (id.version() != 4) return ""; // NPCs and offline accounts have no tier
+                  String known = CACHE.get(id);
+                  if (known != null) return known;
+                  if (RUNNING.get() >= 4 || System.currentTimeMillis() < pausedUntil) return "";
+                  RUNNING.incrementAndGet();
+                  CACHE.put(id, "");
+                  HttpRequest request = HttpRequest.newBuilder(URI.create(
+                                  "https://mctiers.com/api/v2/profile/" + id.toString().replace("-", "")))
+                          .header("User-Agent", "MoonBunClient/2.0").timeout(Duration.ofSeconds(10)).build();
+                  HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                          .whenComplete((r, e) -> RUNNING.decrementAndGet())
+                          .thenAccept(response -> {
+                      if (response.statusCode() == 429) {
+                          pausedUntil = System.currentTimeMillis() + 30_000;
+                          CACHE.remove(id);
+                      }
+                      if (response.statusCode() == 200) CACHE.put(id, best(response.body()));
+                  }).exceptionally(e -> {
+                      System.err.println("MoonBun tier lookup failed: " + e);
+                      return null;
+                  });
+                  return "";
+              }
+
+              // picks the strongest kit: tier 1 beats tier 5, high (pos 0) beats low
+              private static String best(String body) {
+                  JsonObject rankings = JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("rankings");
+                  if (rankings == null) return "";
+                  int score = 99;
+                  String text = "";
+                  for (Map.Entry<String, JsonElement> entry : rankings.entrySet()) {
+                      JsonObject rank = entry.getValue().getAsJsonObject();
+                      int tier = rank.get("tier").getAsInt();
+                      int pos = rank.get("pos").getAsInt();
+                      if (tier * 2 + pos < score) {
+                          score = tier * 2 + pos;
+                          text = (pos == 0 ? "HT" : "LT") + tier + " " + entry.getKey();
+                      }
+                  }
+                  return text;
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/Shields.java << 'EOF'
+          package myclient;
+
+          import java.util.*;
+
+          public class Shields {
+              // when each disabled shield comes back (vanilla axe cooldown is 5 seconds)
+              private static final Map<UUID, Long> UNTIL = new HashMap<>();
+
+              public static void disable(UUID id) {
+                  UNTIL.put(id, System.currentTimeMillis() + 5000);
+              }
+
+              public static boolean disabled(UUID id) {
+                  return UNTIL.getOrDefault(id, 0L) > System.currentTimeMillis();
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/ShieldSoundMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.Shields;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.multiplayer.ClientPacketListener;
+          import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.item.Items;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPacketListener.class)
+          public class ShieldSoundMixin {
+              @Inject(method = "handleSoundEvent", at = @At("TAIL"))
+              private void moonbun$shield(ClientboundSoundPacket packet, CallbackInfo ci) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.level == null
+                          || !packet.getSound().value().location().getPath().equals("item.shield.break")) return;
+                  Player closest = null;
+                  double best = 4; // within 2 blocks of the sound
+                  for (Player p : mc.level.players()) {
+                      if (!p.getMainHandItem().is(Items.SHIELD) && !p.getOffhandItem().is(Items.SHIELD)) continue;
+                      double d = p.distanceToSqr(packet.getX(), packet.getY(), packet.getZ());
+                      if (d < best) {
+                          best = d;
+                          closest = p;
+                      }
+                  }
+                  if (closest != null) Shields.disable(closest.getUUID());
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/TierMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.MyClient;
+          import myclient.Shields;
+          import myclient.Tiers;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.MutableComponent;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.item.Items;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Player.class)
+          public class TierMixin {
+              @Inject(method = "getDisplayName", at = @At("RETURN"), cancellable = true)
+              private void moonbun$tag(CallbackInfoReturnable<Component> cir) {
+                  Player player = (Player) (Object) this;
+                  if (!player.level().isClientSide()) return;
+                  String tier = MyClient.ON.contains("Tiers") ? Tiers.get(player.getUUID()) : "";
+                  boolean health = MyClient.ON.contains("Health");
+                  boolean shield = MyClient.ON.contains("Shield Status")
+                          && (player.getMainHandItem().is(Items.SHIELD) || player.getOffhandItem().is(Items.SHIELD));
+                  if (tier.isEmpty() && !health && !shield) return;
+
+                  MutableComponent name = Component.empty();
+                  if (!tier.isEmpty()) {
+                      name.append(Component.literal("[" + tier + "] ").withStyle(ChatFormatting.GOLD));
+                  }
+                  name.append(cir.getReturnValue());
+                  if (health) {
+                      int hp = (int) Math.ceil(player.getHealth() + player.getAbsorptionAmount());
+                      name.append(Component.literal(" " + hp + "\u2764").withStyle(ChatFormatting.RED));
+                  }
+                  if (shield) {
+                      name.append(Component.literal(" [Shield]").withStyle(
+                              Shields.disabled(player.getUUID()) ? ChatFormatting.RED : ChatFormatting.GREEN));
+                  }
+                  cir.setReturnValue(name);
+              }
+          }
+          EOF
+
+          cat > src/main/java/myclient/mixin/TabTierMixin.java << 'EOF'
+          package myclient.mixin;
+
+          import myclient.MyClient;
+          import myclient.Tiers;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.client.gui.components.PlayerTabOverlay;
+          import net.minecraft.client.multiplayer.PlayerInfo;
+          import net.minecraft.network.chat.Component;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(PlayerTabOverlay.class)
+          public class TabTierMixin {
+              @Inject(method = "getNameForDisplay", at = @At("RETURN"), cancellable = true)
+              private void moonbun$tabTier(PlayerInfo info, CallbackInfoReturnable<Component> cir) {
+                  if (!MyClient.ON.contains("Tiers")) return;
+                  String tier = Tiers.get(info.getProfile().id());
+                  if (tier.isEmpty()) return;
+                  cir.setReturnValue(Component.empty()
+                          .append(Component.literal("[" + tier + "] ").withStyle(ChatFormatting.GOLD))
+                          .append(cir.getReturnValue()));
+              }
+          }
+          EOF
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moonbun-mod
+          path: build/libs/*.jar
